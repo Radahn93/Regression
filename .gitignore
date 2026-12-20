@@ -1,0 +1,14 @@
+# build output and fetched dependencies
+build/
+deps/
+dist/
+*.o
+*.zip
+
+# local test data (may contain hardware identifiers)
+work/
+EFI/
+
+.DS_Store
+._*
+__pycache__/

@@ -1,0 +1,60 @@
+name: Bug report / 问题报告
+description: Something does not work as described / 功能与描述不符
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reproduce the problem (sleep / wake), then run the ioreg command below right away.
+        **Do not post SMBIOS serial numbers, MLB, ROM or system UUID.**
+        请先复现问题（睡眠唤醒），然后立刻运行下面的 ioreg 命令。
+        **不要公开 SMBIOS 序列号、MLB、ROM 或系统 UUID。**
+  - type: input
+    id: machine
+    attributes:
+      label: Machine / 机器
+      placeholder: e.g. Intel NUC8i5BEK, SMBIOS Macmini8,1
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and build / macOS 版本和版本号
+      placeholder: e.g. 15.8.3 (24H241)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Regression, Lilu and WhateverGreen versions / Regression、Lilu、WhateverGreen 版本
+      placeholder: e.g. Regression 0.1.1, Lilu 1.7.2, WhateverGreen 1.7.1
+    validations:
+      required: true
+  - type: input
+    id: display
+    attributes:
+      label: Display and connection / 显示器和接法
+      placeholder: e.g. ASUS VG27AQ1A, HDMI on the onboard port
+  - type: input
+    id: keyboard
+    attributes:
+      label: Keyboards (VID:PID) and how they are connected / 键盘（VID:PID）和接法
+      placeholder: e.g. 0b05:1951 through a USB hub
+  - type: input
+    id: bootargs
+    attributes:
+      label: boot-args
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did and what happened / 操作步骤和结果
+      description: How long the sleep was, how you woke it, whether the screen came back by itself, whether the keyboard worked. / 睡了多久、怎么唤醒、屏幕是否自己亮、键盘能否使用。
+    validations:
+      required: true
+  - type: textarea
+    id: ioreg
+    attributes:
+      label: "`ioreg -r -c Regression -l -w0 | grep -E '\"(HPD|Keyboard)\" ='`"
+      render: text
+    validations:
+      required: true

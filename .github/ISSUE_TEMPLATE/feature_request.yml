@@ -1,0 +1,20 @@
+name: Feature request / 功能建议
+description: Support for another macOS build, machine, display path or keyboard / 支持其它 macOS 版本、机器、显示通路或键盘
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What should Regression do? / 希望 Regression 做什么？
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and macOS version / 硬件和 macOS 版本
+      description: Machine, framebuffer driver version (or `tools/spancheck.py` output), display, keyboard VID:PID. / 机器、帧缓冲驱动版本（或 `tools/spancheck.py` 输出）、显示器、键盘 VID:PID。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence / 证据
+      description: Logs, ioreg output or reverse-engineering notes that show what is needed. / 能说明需求的日志、ioreg 输出或逆向笔记。

@@ -1,0 +1,45 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel   # x86_64 runner: native for the x86_64 kext
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Offline replay
+        run: python3 tools/replay.py .
+
+      - name: Package
+        run: |
+          VERSION=$(grep -m1 '^VERSION=' build.sh | cut -d= -f2)
+          mkdir -p dist
+          cp README.md README.zh-CN.md LICENSE CHANGELOG.md CHANGELOG.zh-CN.md build/
+          (cd build && zip -r -X "../dist/Regression-${VERSION}-RELEASE.zip" \
+            Regression.kext README.md README.zh-CN.md LICENSE CHANGELOG.md CHANGELOG.zh-CN.md)
+          (cd dist && shasum -a 256 *.zip > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Regression
+          path: dist/*
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          overwrite_files: false   # keep assets that were uploaded by hand (e.g. the hardware-tested build)
+          prerelease: ${{ contains(github.ref_name, '-pre') }}
