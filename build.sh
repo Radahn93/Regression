@@ -18,7 +18,7 @@ export ZERO_AR_DATE=1     # no object-file timestamps in the link -> identical o
 
 PRODUCT=Regression
 BUNDLE_ID=org.lands.Regression
-VERSION=0.1.1
+VERSION=0.1.4
 LILU_TAG=${LILU_TAG:-1.7.2}
 CONFIG=${1:-release}
 

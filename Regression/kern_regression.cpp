@@ -15,6 +15,11 @@
 //  D0 上电失败即停止；多显示路径时不强制 RecoverDPLink；复查在控制器工作循环内复核状态、按轮次管理额度、
 //  只在决定探测时写缓存且探测失败可回退；自检 3 纯读；挂钩未完全启用时包装函数只调原函数。
 //
+//  0.1.4：支持 macOS 26（26.7.5 / 25G450）。帧缓冲 24.0.5 与 23.0.7 逐函数对比：类大小、所用字段偏移、热插拔 / 短脉冲 /
+//  链路恢复的逻辑都没变，只是编译器重排，因此只新增一条白名单和对应的扫描长度；不改任何修复行为。
+//
+//  0.1.3：即将睡眠时作废进行中的复查，直到唤醒（或入睡取消）才重新安排，不在入睡途中读硬件或发探测。
+//
 //  ===== HPD 模块 =====
 //
 //  显示器唤醒时会短暂拉低 HDMI 的 HPD，LSPCON 报 sinkCount 1→0→1。若"变成 0"先被
@@ -66,12 +71,15 @@
 //    0x1408d1b8  AppleIntelFramebufferController::RecoverDPLink(AppleIntelFramebuffer*)
 //    0x140bc518  AppleIntelFramebufferController::getWorkLoop()
 //    0x1408b810  AppleIntelFramebufferController::GetDPSinkCount(AppleIntelFramebuffer*, AppleIntelDisplayPath*, u8*)
+//  24.0.5（macOS 26.7.5）对应地址：短脉冲 0x13e409a4、热插拔 0x13e3fd36、InjectHPD 0x13e4134a、SetDPPowerState 0x13dedcf0、
+//    setAttributeForConnection 0x13e0af76、RecoverDPLink 0x13df2126
 //
 
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -107,18 +115,20 @@ constexpr uint32_t kMaxPorts = 4;
 constexpr uint32_t kMaxPaths = 8;
 constexpr uint32_t kDefaultTargetMask = 0x2;           // 端口 1：NUC8 板载 LSPCON（HDMI）
 
-// 已核对的帧缓冲二进制（LC_UUID）。系统更新后 UUID 变了，HPD 部分自动停用，键盘部分照常。
-constexpr uint8_t kVerifiedFbUUIDs[][16] {
-	// AppleIntelCFLGraphicsFramebuffer 23.0.7，macOS 15.8.3（24H241）
-	{0x6A, 0x12, 0x9C, 0x83, 0x8F, 0xE9, 0x34, 0xFD, 0x92, 0x47, 0x7C, 0x48, 0x88, 0xAA, 0xEB, 0x31},
+// 已核对的帧缓冲二进制：LC_UUID，以及偏移核对的扫描长度（该二进制里各函数到下一符号的距离，只在函数自身范围内找）。
+// 系统更新后 UUID 变了，HPD 部分自动停用，键盘部分照常。上面的结构偏移对表里每个版本都成立。
+struct VerifiedFb {
+	uint8_t uuid[16];
+	size_t spanHotplug, spanShortPulse, spanInjectHPD, spanSetAttr, spanRecover;
 };
-
-// 偏移核对的扫描长度 = 本机二进制里各函数到下一符号的距离（只在函数自身范围内找）
-constexpr size_t kSpanHotplug    = 0xc4e;
-constexpr size_t kSpanShortPulse = 0x308;
-constexpr size_t kSpanInjectHPD  = 0x188;
-constexpr size_t kSpanSetAttr    = 0xe94;
-constexpr size_t kSpanRecover    = 0x2f0;
+constexpr VerifiedFb kVerifiedFbs[] {
+	// AppleIntelCFLGraphicsFramebuffer 23.0.7，macOS 15.8.3（24H241）
+	{{0x6A, 0x12, 0x9C, 0x83, 0x8F, 0xE9, 0x34, 0xFD, 0x92, 0x47, 0x7C, 0x48, 0x88, 0xAA, 0xEB, 0x31}, 0xc4e, 0x308, 0x188, 0xe94, 0x2f0},
+	// AppleIntelCFLGraphicsFramebuffer 24.0.5，macOS 26.7.5（25G450）
+	{{0x3B, 0x89, 0x17, 0x3A, 0x31, 0x98, 0x39, 0x07, 0xA0, 0x52, 0x34, 0x25, 0x0A, 0x03, 0xA9, 0x23}, 0xc6e, 0x308, 0x188, 0xe86, 0x2f0},
+};
+// -reghpdforce 用于名单外的版本时的扫描长度：取各项最小值
+constexpr VerifiedFb kFallbackFb {{}, 0xc4e, 0x308, 0x188, 0xe86, 0x2f0};
 constexpr uint32_t kAttrDPIRQ = 0x64706972;           // 'dpir' kConnectionHandleDisplayPortEvent
 constexpr uint64_t kDPEventForceRetrain = 3;          // kIODPEventForceRetrain
 constexpr IOOptionBits kUserRequestProbe = 0x00000001; // kIOFBUserRequestProbe
@@ -191,6 +201,8 @@ struct State {
 	uint32_t wdChecksLeft {0};
 	uint32_t wdProbes[kMaxPorts] {};
 	const char *wdWhy {""};
+	bool wdAsleep {false};        // 已收到"即将睡眠"、还没收到唤醒 / 入睡取消：不安排复查
+	uint32_t wdCancelled {0};     // 因入睡而作废的复查轮数
 	// 唤醒通知
 	thread_call_t initCall {nullptr};
 	uint32_t initTries {0};
@@ -270,6 +282,7 @@ void publishThread(thread_call_param_t, thread_call_param_t) {
 	setObj(d, "Watchdog Probes", NUM(g.watchdogProbes));
 	setObj(d, "Probe Errors", NUM(g.probeErrors));
 	setObj(d, "Cache Reverts", NUM(g.cacheReverts));
+	setObj(d, "Post Checks Cancelled", NUM(g.wdCancelled));
 	setObj(d, "Self Tests", NUM(g.selfTests));
 	OSArray *a = logLock ? OSArray::withCapacity(kLogLines) : nullptr;
 	auto copy = logLock ? static_cast<char (*)[kLogLen]>(IOMalloc(sizeof(logRing))) : nullptr;   // 不放栈上（8 KB）
@@ -340,6 +353,10 @@ void *currentController() { return g.gController ? *g.gController : nullptr; }
 void armWatchdog(uint32_t checks, const char *why, bool newCycle) {
 	if (!g.wdCall || !g.watch || !g.wdLock) return;
 	IOSimpleLockLock(g.wdLock);
+	if (g.wdAsleep) {   // 入睡途中、唤醒通知之前的 A/B 动作：不安排，唤醒通知到达时会另开完整的一轮
+		IOSimpleLockUnlock(g.wdLock);
+		return;
+	}
 	if (newCycle || g.wdChecksLeft == 0) {
 		for (auto &n : g.wdProbes) n = 0;
 		g.wdChecksLeft = checks;
@@ -352,6 +369,30 @@ void armWatchdog(uint32_t checks, const char *why, bool newCycle) {
 	clock_interval_to_deadline(kWatchIntervalMs, kMillisecondScale, &dl);
 	thread_call_enter_delayed(g.wdCall, dl);
 	IOSimpleLockUnlock(g.wdLock);
+}
+
+// 即将睡眠：作废进行中的一轮、取消定时。代号递增后，已在执行的回调在门内或探测前会发现过期而放弃。不阻塞
+void suspendWatchdog() {
+	if (!g.wdCall || !g.wdLock) return;
+	IOSimpleLockLock(g.wdLock);
+	g.wdAsleep = true;
+	if (g.wdChecksLeft > 0) {
+		g.wdChecksLeft = 0;
+		g.wdCancelled++;
+	}
+	__atomic_add_fetch(&g.wdGen, 1, __ATOMIC_RELEASE);
+	thread_call_cancel(g.wdCall);
+	IOSimpleLockUnlock(g.wdLock);
+}
+
+// 唤醒或入睡取消：允许重新安排。返回此前是否处于入睡状态
+bool resumeWatchdog() {
+	if (!g.wdLock) return false;
+	IOSimpleLockLock(g.wdLock);
+	bool was = g.wdAsleep;
+	g.wdAsleep = false;
+	IOSimpleLockUnlock(g.wdLock);
+	return was;
 }
 
 enum WdResult : int { kWdNone, kWdStale, kWdNoFb, kWdOnline, kWdNotOurs, kWdNoPath, kWdReadErr, kWdNoSink, kWdBudget, kWdProbe, kWdRead };
@@ -495,17 +536,27 @@ void watchdogThread(thread_call_param_t, thread_call_param_t) {
 }
 // @replay-end hpd-watch
 
-// 系统唤醒通知 → 启动复查
-IOReturn pmHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+// 系统电源通知：唤醒 → 启动复查；即将睡眠 → 停止复查；入睡取消 → 恢复
+// @replay-begin hpd-pm
+IOReturn pmHandler(void *, void *, UInt32 messageType, IOService *, void *arg, vm_size_t argSize) {
 	if (messageType == kIOMessageSystemHasPoweredOn) {
 		g.wakes++;
+		resumeWatchdog();
 		armWatchdog(kWatchChecks, "wake", true);   // HPD 模块未启用时 armWatchdog 直接返回
 		kbd::onWake();
 	} else if (messageType == kIOMessageSystemWillSleep) {
-		kbd::onSleep();   // 只记状态、取消待执行的检查，立即返回（不拖延睡眠）
+		suspendWatchdog();
+		// 立即返回。只有打开了入睡前重置（默认关）才请内核等一会儿，由键盘模块做完后放行
+		auto note = argSize >= sizeof(IOPowerStateChangeNotification) ? static_cast<IOPowerStateChangeNotification *>(arg) : nullptr;
+		uint32_t waitUs = kbd::onSleep(note ? note->powerRef : nullptr);
+		if (note && waitUs) note->returnValue = waitUs;
+	} else if (messageType == kIOMessageSystemWillNotSleep) {
+		if (resumeWatchdog()) armWatchdog(kWatchChecks, "sleep cancelled", false);
+		kbd::onSleepCancelled();
 	}
 	return kIOReturnSuccess;
 }
+// @replay-end hpd-pm
 
 void initThread(thread_call_param_t, thread_call_param_t) {
 	if (g.pmNotifier) return;
@@ -828,10 +879,10 @@ bool readImageUUID(mach_vm_address_t base, size_t size, uint8_t out[16]) {
 	return false;
 }
 
-bool isVerifiedFb(const uint8_t uuid[16]) {
-	for (auto &k : kVerifiedFbUUIDs)
-		if (memcmp(k, uuid, 16) == 0) return true;
-	return false;
+const VerifiedFb *findVerifiedFb(const uint8_t uuid[16]) {
+	for (auto &k : kVerifiedFbs)
+		if (memcmp(k.uuid, uuid, 16) == 0) return &k;
+	return nullptr;
 }
 
 void readTargetMask() {
@@ -862,7 +913,9 @@ void onFBLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t 
 		         uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
 	else
 		strlcpy(g.fbUUID, "(unreadable)", sizeof(g.fbUUID));
-	g.fbVerified = haveUUID && isVerifiedFb(uuid);
+	const VerifiedFb *known = haveUUID ? findVerifiedFb(uuid) : nullptr;
+	const VerifiedFb &fb = known ? *known : kFallbackFb;
+	g.fbVerified = known != nullptr;
 	if (!g.fbVerified && !g.forceFb) {
 		g.status = "framebuffer binary not in the verified list - HPD module off (boot-arg -reghpdforce overrides)";
 		logLine("%s; UUID %s", g.status, g.fbUUID);
@@ -896,9 +949,9 @@ void onFBLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t 
 	mach_vm_address_t lo = address, hi = address + size;
 
 	// A 型：控制器端口数组 / 端口状态 / 缓存 sinkCount；fOnline 用于区分 A/B
-	bool okA = hasDisp32(hp, kSpanHotplug, lo, hi, kOffFbArray) && hasDisp32(hp, kSpanHotplug, lo, hi, kOffPortState) &&
-	           hasDisp32(hp, kSpanHotplug, lo, hi, kOffSinkCache) && hasDisp32(sp, kSpanShortPulse, lo, hi, kOffPortState) &&
-	           hasDisp32(sp, kSpanShortPulse, lo, hi, kOffSinkCache) && hasDisp32(inj, kSpanInjectHPD, lo, hi, kOffOnline);
+	bool okA = hasDisp32(hp, fb.spanHotplug, lo, hi, kOffFbArray) && hasDisp32(hp, fb.spanHotplug, lo, hi, kOffPortState) &&
+	           hasDisp32(hp, fb.spanHotplug, lo, hi, kOffSinkCache) && hasDisp32(sp, fb.spanShortPulse, lo, hi, kOffPortState) &&
+	           hasDisp32(sp, fb.spanShortPulse, lo, hi, kOffSinkCache) && hasDisp32(inj, fb.spanInjectHPD, lo, hi, kOffOnline);
 	if (!okA) {
 		g.status = "structure offsets not found in code (unsupported framebuffer version) - inactive";
 		logLine("%s", g.status);
@@ -906,10 +959,10 @@ void onFBLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t 
 		return;
 	}
 	// B 型：显示路径数组 / 路径端口号（短脉冲函数里查）、'dpir' 处理（setAttributeForConnection）、RecoverDPLink 计数
-	bool okPath = hasDisp32(sp, kSpanShortPulse, lo, hi, kOffPathCount) && hasDisp32(sp, kSpanShortPulse, lo, hi, kOffPaths) &&
-	              hasDisp32(sp, kSpanShortPulse, lo, hi, kOffPathPort);
-	bool okB = pw && sa && rc && okPath && hasDisp32(sa, kSpanSetAttr, lo, hi, kAttrDPIRQ) &&
-	           hasDisp32(sa, kSpanSetAttr, lo, hi, kOffPaths) && hasDisp32(rc, kSpanRecover, lo, hi, kOffRecoverCnt);
+	bool okPath = hasDisp32(sp, fb.spanShortPulse, lo, hi, kOffPathCount) && hasDisp32(sp, fb.spanShortPulse, lo, hi, kOffPaths) &&
+	              hasDisp32(sp, fb.spanShortPulse, lo, hi, kOffPathPort);
+	bool okB = pw && sa && rc && okPath && hasDisp32(sa, fb.spanSetAttr, lo, hi, kAttrDPIRQ) &&
+	           hasDisp32(sa, fb.spanSetAttr, lo, hi, kOffPaths) && hasDisp32(rc, fb.spanRecover, lo, hi, kOffRecoverCnt);
 
 	KernelPatcher::RouteRequest reqs[] {
 		{kSymShortPulse, wrapShortPulse, g.orgShortPulse},
@@ -997,7 +1050,7 @@ PluginConfiguration ADDPR(config) {
 	arrsize(bootargDebug),
 	bootargBeta,
 	arrsize(bootargBeta),
-	KernelVersion::Sequoia,   // 只在 macOS 15 上核对过
-	KernelVersion::Sequoia,
+	KernelVersion::Sequoia,   // 核对过 macOS 15.8.3 与 26.7.5
+	KernelVersion::Tahoe,
 	pluginStart
 };

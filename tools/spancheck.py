@@ -13,8 +13,17 @@ def const(name):
     m = re.search(r'constexpr\s+\w+\s+' + name + r'\s*=\s*(0x[0-9a-fA-F]+)', src)
     if not m: print(f'ERROR: {name} not found in source'); sys.exit(2)
     return int(m.group(1), 16)
-wl = re.search(r'kVerifiedFbUUIDs\[\]\[16\]\s*\{(.*?)\n\};', src, re.S)
-uuids = [bytes(int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]{2})', row)) for row in re.findall(r'\{([^{}]*)\}', wl.group(1))] if wl else []
+tbl = re.search(r'constexpr VerifiedFb kVerifiedFbs\[\]\s*\{(.*?)\n\};', src, re.S)
+SPANS = ('hp', 'sp', 'inj', 'sa', 'rc')   # 与 struct VerifiedFb 的字段顺序一致
+rows = {}
+for u, rest in re.findall(r'\{\{([^{}]*)\},([^{}]*)\}', tbl.group(1) if tbl else ''):
+    uid = bytes(int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]{2})\b', u)); sp = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', rest)]
+    if len(uid) != 16 or len(sp) != 5: print('ERROR: malformed kVerifiedFbs row'); sys.exit(2)
+    rows[uid] = dict(zip(SPANS, sp))
+fbm = re.search(r'kFallbackFb\s*\{\{\},([^{}]*)\}', src)
+if not rows or not fbm: print('ERROR: kVerifiedFbs / kFallbackFb not found in source'); sys.exit(2)
+fallback = dict(zip(SPANS, [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', fbm.group(1))]))
+uuids = list(rows)
 d = open('/System/Library/KernelCollections/SystemKernelExtensions.kc', 'rb').read()
 E = entries(d); vm, fo = E['com.apple.driver.AppleIntelCFLGraphicsFramebuffer']
 ncmds = struct.unpack_from('<I', d, fo + 16)[0]; p = fo + 32; uuid = None
@@ -25,26 +34,29 @@ for i in range(ncmds):
 bad = 0
 print(f'framebuffer LC_UUID {uuid.hex().upper() if uuid else None}; whitelist: {[u.hex().upper() for u in uuids]}')
 if not uuid or uuid not in uuids: print('MISMATCH: this machine\'s framebuffer is not in the whitelist'); bad += 1
+span = rows.get(uuid, fallback)
+for k in SPANS:
+    if fallback[k] != min(r[k] for r in rows.values()): print(f'MISMATCH: kFallbackFb {k} is not the minimum of the table'); bad += 1
 syms = {n: v for n, t, s, de, v in entry_symbols(d, fo) if v}
 text = sorted(v for n, t, s, de, v in entry_symbols(d, fo) if v and (t & 0x0e) == 0x0e)
 H, L = hdr_lcs(d, 0); S = segs_of(d, L)
 def rd(a, n):
     for s in S:
         if s['vm'] <= a < s['vm'] + s['fs']: o = a - s['vm'] + s['fo']; return d[o:o + n]
-fn = {'sp': ('__ZN31AppleIntelFramebufferController23invokeShortPulseHandlerEj', const('kSpanShortPulse')),
-      'hp': ('__ZN31AppleIntelFramebufferController20invokeHotplugHandlerEj', const('kSpanHotplug')),
-      'inj': ('__ZN31AppleIntelFramebufferController9InjectHPDEP21AppleIntelFramebuffer', const('kSpanInjectHPD')),
-      'sa': ('__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm', const('kSpanSetAttr')),
-      'rc': ('__ZN31AppleIntelFramebufferController13RecoverDPLinkEP21AppleIntelFramebuffer', const('kSpanRecover'))}
-for k, (name, span) in fn.items():
+fn = {'sp': ('__ZN31AppleIntelFramebufferController23invokeShortPulseHandlerEj', span['sp']),
+      'hp': ('__ZN31AppleIntelFramebufferController20invokeHotplugHandlerEj', span['hp']),
+      'inj': ('__ZN31AppleIntelFramebufferController9InjectHPDEP21AppleIntelFramebuffer', span['inj']),
+      'sa': ('__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm', span['sa']),
+      'rc': ('__ZN31AppleIntelFramebufferController13RecoverDPLinkEP21AppleIntelFramebuffer', span['rc'])}
+for k, (name, sp) in fn.items():
     a = syms[name]; i = bisect.bisect_right(text, a); dist = text[i] - a
-    ok = span <= dist; bad += not ok
-    print(f'{"ok      " if ok else "MISMATCH"} span {k:4s} {span:#6x} <= distance to next symbol {dist:#6x}')
+    ok = sp == dist if uuid in rows else sp <= dist; bad += not ok
+    print(f'{"ok      " if ok else "MISMATCH"} span {k:4s} {sp:#6x} vs distance to next symbol {dist:#6x}')
 checks = [('hp', 'kOffFbArray'), ('hp', 'kOffPortState'), ('hp', 'kOffSinkCache'), ('sp', 'kOffPortState'), ('sp', 'kOffSinkCache'),
           ('inj', 'kOffOnline'), ('sp', 'kOffPathCount'), ('sp', 'kOffPaths'), ('sp', 'kOffPathPort'), ('sa', 'kAttrDPIRQ'),
           ('sa', 'kOffPaths'), ('rc', 'kOffRecoverCnt')]
 for f, cname in checks:
-    name, span = fn[f]; disp = const(cname)
-    ok = struct.pack('<I', disp) in rd(syms[name], span); bad += not ok
+    name, sp = fn[f]; disp = const(cname)
+    ok = struct.pack('<I', disp) in rd(syms[name], sp); bad += not ok
     print(f'{"ok      " if ok else "MISSING "} {f:4s} {cname:15s} {disp:#010x}')
 sys.exit(1 if bad else 0)

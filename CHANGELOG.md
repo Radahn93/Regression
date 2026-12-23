@@ -6,6 +6,48 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] — Unreleased
+
+**macOS 26**
+- Loads on macOS 26 (Darwin 25). AppleIntelCFLGraphicsFramebuffer 24.0.5 of macOS 26.7.5 (25G450), LC_UUID
+  `3B89173A-3198-3907-A052-34250A03A923`, is on the whitelist. Compared function by function with 23.0.7: class sizes,
+  all structure offsets used and the hot-plug / short-pulse / link-recovery logic are unchanged.
+- Scan lengths are now kept per verified binary (`kVerifiedFbs`). No repair behaviour changed.
+- First run on macOS 26.7.5 (2026-12-23): two real sleeps. Fix B restored the HDMI link once (forced RecoverDPLink, rc 0); the
+  ROG keyboard froze during the second sleep and was recovered 0.6 s after the check. Pre-sleep reset not tried on 26 yet.
+
+## [0.1.3] — Unreleased
+
+**HPD module**
+- A running post-wake check cycle is cancelled when the system is about to sleep, and checks are scheduled again only
+  after the wake (or a cancelled sleep), so nothing reads the hardware or probes on the way into sleep. New status field
+  `Post Checks Cancelled`.
+
+**Keyboard module**
+- `Defects After Sleep Reset` counts each device at most once per wake; it used to count twice when both checks found
+  the defect.
+- A boot-arg `regkbsleep` outside 0-2 is reported in the log and leaves the feature off; it used to be ignored silently.
+
+**Verification**
+- 17 new offline scenarios (96 in total); the power notification entry point `pmHandler` is now covered as well.
+
+## [0.1.2] — Unreleased
+
+**Keyboard module**
+- New, off by default: pre-sleep reset. Keyboards known to freeze (or all keyboards) are re-enumerated and verified just
+  before the system sleeps, so that they may still wake the machine. Enable with `debug.regression_kb_sleep=1` or the
+  boot-arg `regkbsleep=1`. Sleep is held for at most 8 s and is always released. Experimental: whether it prevents the
+  freeze is still being tested.
+- New Info.plist key `KeyboardSleepResetDevices`, self test `debug.regression_kb_test=4` (drill without sleeping), and
+  status fields for the pre-sleep reset, including `Defects After Sleep Reset`.
+
+**Documentation**
+- The freeze happens after short sleeps too, not only after medium or long ones; real-wake results updated (both the
+  keyboard repair and fixes A and B have now worked in real wakes).
+
+**Verification**
+- 25 new offline scenarios (79 in total).
+
 ## [0.1.1] — 2026-12-19
 
 First public release. Revised after two rounds of independent code review (4 high-priority and 6 medium-priority

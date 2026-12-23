@@ -31,7 +31,7 @@ The other monitor does not toggle HPD on wake, so it never triggers this. Upgrad
 1.78 did not change the behaviour, and in the failing logs AUX transactions and link training all succeed — the
 fault is in how the framebuffer interprets the change, not in the signal.
 
-### 1.3 Functions and structures (23.0.7)
+### 1.3 Functions and structures (23.0.7; offsets identical in 24.0.5 of macOS 26.7.5)
 
 | Name | Notes |
 |---|---|
@@ -67,12 +67,15 @@ post-wake check.
   in memory (in the SystemKC, kmod_info.address equals the vmaddr of its fileset entry; magic `feedfacf`). The
   LC_UUID is read from there at load time and compared with a whitelist; if it is not listed, the HPD module stays off.
 - **Offset verification**: the displacement constants above are searched for in each function's machine code, only
-  between the function start and the next symbol (hotplug 0xc4e, shortPulse 0x308, InjectHPD 0x188, setAttr 0xe94,
+  between the function start and the next symbol (for 23.0.7: hotplug 0xc4e, shortPulse 0x308, InjectHPD 0x188, setAttr 0xe94,
   RecoverDPLink 0x2f0); a feature is enabled only if all of its constants are found.
 - **Target ports only** (`HPDPortMask`).
 - **The post-wake check runs inside the controller's work loop (command gate)**, the same serial context as the
   short-pulse and hot-plug handlers; it re-reads the state after entering, writes the cache only when it decides to
   probe, and restores it if the probe fails and the state has not changed.
+- **Checks stop on the way into sleep** (0.1.3): `kIOMessageSystemWillSleep` drops the current cycle and blocks new
+  ones; `kIOMessageSystemHasPoweredOn` starts a full new cycle, a cancelled sleep resumes checking. Fixes A and B keep
+  working in between, they just do not schedule a check.
 - The hooks only call the original while the module is not fully enabled; no instruction of Apple's driver is patched.
 
 ### 1.6 Tests
@@ -82,16 +85,17 @@ post-wake check.
 - Self test `=1`: after powering down and clearing the cache, an injected short pulse makes Apple's driver print
   exactly the sequence of the real failure (`Event remove` → `Returning as HPD is high`); fix B matches and the
   picture is back about 90 ms later.
-- Real wakes (original monitor): 6 with 0.1.0 / 0.1.1; 5 type-C black screens lit by the post-wake check about 1.5 s
-  after wake, and once Apple's driver recovered by itself (Hot_Plug saw the 0 first) and the module correctly stayed
-  out of the way.
+- Real wakes (original monitor), 0.1.0 / 0.1.1, 11 recorded: 7 of type C lit by the post-wake check about 1.5 s after
+  wake; one of type A reconnected about 0.4 s after the fix; one of type B where the display path was already lit,
+  recovered by the forced RecoverDPLink; twice Apple's driver recovered by itself (Hot_Plug saw the 0 first) and the
+  module correctly stayed out of the way.
 - Other monitor: no HPD toggling on wake, and the module never acted.
 
 ## 2. USB keyboard frozen after wake (keyboard module)
 
 ### 2.1 Symptom and signature
 
-After medium or long sleep the ROG STRIX SCOPE RX stays dark and does not react to keys, while a second keyboard
+After some sleeps, short or long, the ROG STRIX SCOPE RX stays dark and does not react to keys, while a second keyboard
 attached at the same time works. It happened both through a hub and plugged directly into the host, and never under
 Windows. While frozen:
 
@@ -140,19 +144,40 @@ kernel; the module accepts both.
 
 - Repeated forced-reset self tests: each of the three devices re-enumerated in about 0.6 s, identity verified, status
   word 0x2, HID driver attached, no failures.
-- Keyboards were fine on all 6 real wakes (no freeze occurred, so the module did nothing). Before any handling
-  existed, the same keyboard froze in the way described above several times, and manual re-enumeration recovered it.
+- Real freezes: 2 of the 11 recorded wakes. Both times GET_STATUS stalled twice with `0xe0005000` 3 s after wake, the same
+  device came back after 0.6 s and 1.6 s, and the keyboard was usable again. While frozen it could not wake the machine.
+- Sleep duration does not predict the freeze: in one boot, sleeps of 9.4 h, 5 min, 20 min and 10 h were fine, frozen,
+  fine and frozen.
+
+### 2.6 Pre-sleep reset (0.1.2, off by default)
+
+The repair in 2.4 cannot help a keyboard to wake the machine. The pre-sleep reset re-enumerates it while the system is
+still awake, hoping that a freshly connected keyboard survives the sleep. This is a hypothesis under test, which is why
+the option is off by default and `Defects After Sleep Reset` counts the failures.
+
+- **Holding sleep.** On `kIOMessageSystemWillSleep` the root domain calls general-interest clients through
+  `IOService::pmTellClientWithResponse` (checked in the 24.6.0 kernel). A handler that sets
+  `IOPowerStateChangeNotification.returnValue` to a non-zero time makes the kernel wait for
+  `acknowledgeSleepWakeNotification(powerRef)`; with 0 it does not wait. The kernel's own limit for this message is
+  30 s even if less was requested, so the module arms its own 8 s timer that acknowledges regardless of the reset. A late acknowledgement carries an old serial
+  number and is ignored. USB is still powered at this point, drivers are powered down afterwards.
+- **Flow.** The handler only records the reference and starts a thread call. The thread probes each target keyboard,
+  resets it, verifies that the same device came back (same checks as 2.4, shorter time limits), gives the system up to
+  0.6 s to set the remote-wakeup bit, and acknowledges. Every path ends in the acknowledgement.
+- **Limits.** Sleep released after 8 s at the latest, no new reset after 2.5 s, 1 s waiting for a check that is still running, 2 s for the device
+  to return and 1.5 s for its drivers. A wake or a cancelled sleep during the work stops further resets.
+- The module never sets the remote-wakeup feature itself; it only logs whether the bit is on.
 
 ## 3. Offline replay
 
 `tools/replay.py` extracts the logic from the sources between `// @replay-begin <name>` / `// @replay-end <name>`
-markers, compiles it against mocked IOKit, USB devices, clock, thread calls, work loop and private fields, and runs 54
+markers, compiles it against mocked IOKit, USB devices, clock, thread calls, work loop and private fields, and runs 96
 scenarios:
 
-- Keyboard (31): healthy devices untouched, a single STALL untouched, busy devices skipped, malformed descriptors
+- Keyboard (62, of which 30 for the pre-sleep reset): healthy devices untouched, a single STALL untouched, busy devices skipped, malformed descriptors
   never reset, a different device on the port neither credited nor reset again, serial / VID mismatch, missing
   locationID, reset failure, device not returning, per-wake limit, sleep cancellation, an old callback not affecting a
   newer wake, configuration bounds and atomic publication, and more.
-- HPD (23): A/B classification (including 2 → 1 not being B), non-target ports untouched, inactive module only calling
+- HPD (34): A/B classification (including 2 → 1 not being B), non-target ports untouched, inactive module only calling
   the original, nested context restore, stop on D0 failure, no forced recovery with multiple paths, probe budget and
-  cycles, cache restore after a failed probe, read-only self test, and more.
+  cycles, cache restore after a failed probe, read-only self test, no checks on the way into sleep, and more.

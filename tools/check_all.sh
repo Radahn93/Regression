@@ -13,8 +13,8 @@ cd "$(dirname "$0")/.."
 VERSION=$(sed -n 's/^VERSION=//p' build.sh)
 BUNDLE_ID=$(sed -n 's/^BUNDLE_ID=//p' build.sh)
 LILU_MIN=1.7.2
-MIN_KERNEL=24.0.0
-MAX_KERNEL=24.99.99
+MIN_KERNEL=${MIN_KERNEL:-24.0.0}
+MAX_KERNEL=${MAX_KERNEL:-25.99.99}
 K=build/Regression.kext; BIN=$K/Contents/MacOS/Regression
 SDK=${DEPS_DIR:-deps}/MacKernelSDK
 KCTOOLS=$(pwd)/tools; export KCTOOLS
@@ -64,7 +64,7 @@ else
   skip "no Lilu.kext given (set LILU_KEXT or use --efi)"
 fi
 UND=$(nm -u "$BIN")   # 先存进变量：管道里 grep -q 提前退出会让 nm 收到 SIGPIPE，在 pipefail 下误报
-for s in _thread_call_allocate_with_priority _clock_interval_to_absolutetime_interval _IOLockTryLock __ZN9IOService9waitQuietEy; do
+for s in _thread_call_allocate_with_priority _clock_interval_to_absolutetime_interval _IOLockTryLock __ZN9IOService9waitQuietEy _acknowledgeSleepWakeNotification; do
   if grep -qx "$s" <<< "$UND"; then ok "uses $s"; else bad "$s not referenced"; fi
 done
 expect_exit 2 "negative: missing kext path is rejected" python3 tools/checksyms.py /nonexistent "$BIN"
@@ -124,7 +124,7 @@ chk OSBundleRequired Root
 chk OSBundleLibraries:as.vit9696.Lilu "$LILU_MIN"
 chk OSBundleLibraries:com.apple.iokit.IOUSBHostFamily 1.2
 chk "IOKitPersonalities:$BUNDLE_ID:HPDPortMask" 2
-for k in KeyboardWakeDelayMs KeyboardRecheckDelayMs KeyboardExtraDevices; do
+for k in KeyboardWakeDelayMs KeyboardRecheckDelayMs KeyboardExtraDevices KeyboardSleepResetDevices; do
   if [ "$(plist "$P" "IOKitPersonalities:$BUNDLE_ID:$k")" != "<missing>" ]; then ok "personality has $k"; else bad "personality lacks $k"; fi
 done
 if plutil -lint "$P" > /dev/null; then ok "plutil -lint"; else bad "Info.plist does not lint"; fi

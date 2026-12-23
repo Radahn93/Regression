@@ -42,6 +42,15 @@
 			<integer>12000</integer>
 			<key>KeyboardExtraDevices</key>
 			<array/>
+			<key>KeyboardSleepResetDevices</key>
+			<array>
+				<dict>
+					<key>idVendor</key>
+					<integer>2821</integer>
+					<key>idProduct</key>
+					<integer>6481</integer>
+				</dict>
+			</array>
 		</dict>
 	</dict>
 	<key>NSHumanReadableCopyright</key>

@@ -1,6 +1,6 @@
 //
 //  kern_kbd.cpp
-//  Regression — 键盘模块（0.1.1）
+//  Regression — 键盘模块（0.1.3）
 //
 //  针对的缺陷（12-18 21:45 在 ROG STRIX SCOPE RX 上抓到）：睡眠恢复后键盘灯不亮、按键无效，
 //    · 重置前：GET_DESCRIPTOR（"你是什么设备"）正常，GET_STATUS（最基本的状态查询）被 STALL；
@@ -9,7 +9,7 @@
 //  STALL 的错误码：内核里 IOUSBHostDevice::deviceRequest 返回 kUSBHostReturnPipeStalled = 0xe0005000；
 //  用户态看到的 0xe000404f 是 AppleUSBHostUserClient::translateIOReturnToLegacy 翻译后的旧码。两个都认。
 //
-//  流程（0.1.1）：
+//  唤醒后的流程：
 //    · 唤醒时记下时刻与唤醒代号，按"唤醒时刻 + WakeDelay（3 s）/ + RecheckDelay（12 s）"的绝对时间各查一轮；
 //      即将睡眠或新的唤醒开始时，旧代号的检查作废，进行中的检查不再发起重置。自检用独立任务，不顶掉唤醒检查。
 //    · 扫描所有带 HID 键盘接口（bInterfaceClass 3 / bInterfaceProtocol 1）的 IOUSBHostDevice 及 KeyboardExtraDevices；
@@ -21,9 +21,18 @@
 //    · 每台设备每次唤醒（两轮合计）最多重置 2 次；放弃后本次唤醒不再处理它。
 //  另外记录新设备的 HID 键盘接口是否已挂上驱动（"驱动就绪"，仅作参考；能否打字以人工确认为准）。
 //
+//  入睡前重置（0.1.2，默认关闭）：键盘若在睡眠中卡死，按键就发不出唤醒信号，唤醒后再修也来不及。
+//    打开后，系统即将睡眠（kIOMessageSystemWillSleep，此时 USB 仍供电）时先把目标键盘重新枚举一次，
+//    并请内核等一下，做完立即放行。内核自己的等待上限是 30 s，所以另设 kSleepHoldMs 的定时器兜底：到点无论
+//    重置是否返回都放行，之后不再发起新的重置。迟到的放行会被内核按序号忽略。
+//    是否真能避免卡死仍待验证："Defects After Sleep Reset" 记录重置过之后仍然卡死的次数（每台设备每次唤醒最多记 1 次）。
+//    模式：0 关；1 只处理已知会卡死的键盘（本次开机抓到过，或列在 KeyboardSleepResetDevices）；2 所有键盘。
+//    boot-arg regkbsleep=N 设初值（不是 0-2 时保持关闭并记日志）；sudo sysctl debug.regression_kb_sleep=N 随时切换（重启后回到初值）。
+//
 //  自检：sudo sysctl debug.regression_kb_test=1  只检查所有键盘，不重置
 //                                            =2  检查，有缺陷的重置并核实（与唤醒时相同）
 //                                            =3  强制重置所有键盘并核实（测试重置路径，键盘会断开约 1 s）
+//                                            =4  演练入睡前重置（不睡眠；模式为 0 时按模式 1 演练）
 //  ioreg：Regression 服务的 "Keyboard" 属性。boot-arg -regkboff 关闭本模块。
 //
 
@@ -33,6 +42,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
@@ -104,11 +114,24 @@ constexpr uint32_t kMaxDevs = 16;
 constexpr uint32_t kMaxExtra = 8;
 constexpr uint32_t kRequestTimeoutMs = 500;
 constexpr uint32_t kMaxResetsPerWake = 2;     // 每台设备每次唤醒（两轮合计）
-constexpr uint32_t kReturnWaitMs = 8000;      // 重置后等新设备对象出现
-constexpr uint64_t kQuietWaitNs = 5000000000ULL;
 constexpr uint32_t kServiceRetries = 5;
+constexpr uint32_t kMaxKnown = 8;             // 记住的缺陷型号 / 入睡前重置列表上限
+constexpr uint32_t kSleepHoldMs = 8000;       // 入睡最多被拖延这么久（holdCall 保证）
+constexpr uint32_t kSleepStartMs = 2500;      // 入睡前：超过这个时间不再发起新的重置
+constexpr uint32_t kSleepLockMs = 1000;       // 入睡前：等进行中的检查让出工作锁
+constexpr uint32_t kRemoteWakeup = 2;         // GET_STATUS 状态字 bit1：允许远程唤醒
 
-enum Reason : int { kWake1 = 0, kTestCheck = 1, kTestFix = 2, kTestForce = 3, kWake2 = 4 };
+// 重置后核实的时间上限
+struct Limits {
+	uint32_t returnMs;    // 等新设备对象出现
+	uint32_t pollMs;
+	uint64_t quietNs;     // 等驱动匹配完
+	uint32_t openTries;   // 每次间隔 200 ms
+};
+constexpr Limits kWakeLimits {8000, 250, 5000000000ULL, 10};
+constexpr Limits kSleepLimits {2000, 100, 1500000000ULL, 3};
+
+enum Reason : int { kWake1 = 0, kTestCheck = 1, kTestFix = 2, kTestForce = 3, kTestSleep = 4, kWake2 = 5 };
 
 const char *reasonName(int r) {
 	switch (r) {
@@ -129,6 +152,8 @@ struct Config {
 	uint32_t recheckDelayMs {12000};
 	Extra extra[kMaxExtra] {};
 	uint32_t extraCount {0};
+	Extra sleepDev[kMaxKnown] {};   // 入睡前重置：已知会卡死的型号
+	uint32_t sleepDevCount {0};
 };
 
 struct Ident {
@@ -189,6 +214,25 @@ struct State {
 	uint32_t skipped {0};
 	uint32_t hidReady {0};
 	uint32_t staleSkipped {0};
+	// 入睡前重置（sleepBusy / sleepRef / sleepMode 由 schedLock 保护，其余由 workLock 保护）
+	uint32_t sleepMode {0};
+	thread_call_t sleepCall {nullptr};
+	bool sleepBusy {false};
+	void *sleepRef {nullptr};           // 非空 = 还没放行这次入睡
+	uint32_t sleepRefGen {0};
+	thread_call_t holdCall {nullptr};   // 到点强制放行
+	uint32_t sleepTimeouts {0};
+	uint32_t sleepResets {0};
+	uint32_t sleepReady {0};
+	uint32_t sleepSkipped {0};
+	uint32_t sleepErrors {0};
+	uint32_t sleepHoldMs {0};           // 最近一次实际拖延
+	uint32_t defectsAfterReset {0};     // 入睡前重置过、唤醒后仍卡死
+	Extra known[kMaxKnown] {};          // 本次开机抓到过缺陷的型号
+	uint32_t knownCount {0};
+	Ident sleepMark[kMaxKnown] {};      // 最近一次入睡前重置成功的设备
+	uint32_t sleepMarkCount {0};
+	uint32_t sleepMarkGen {0};
 	// 最近一次扫描到的键盘
 	char seen[kMaxDevs][80] {};
 	uint32_t seenCount {0};
@@ -203,6 +247,7 @@ void clampConfig(Config &c) {
 		c.recheckDelayMs = c.recheckDelayMs < lo ? lo : (c.recheckDelayMs > 60000 ? 60000 : c.recheckDelayMs);
 	}
 	if (c.extraCount > kMaxExtra) c.extraCount = kMaxExtra;
+	if (c.sleepDevCount > kMaxKnown) c.sleepDevCount = kMaxKnown;
 }
 
 // 取配置快照。首次在插件服务就绪后解析：先解析到局部变量、校正，再在锁内整体发布；
@@ -383,25 +428,25 @@ bool sameIdentity(const Config &c, const Dev &orig, const Dev &cand, const char 
 	return true;
 }
 
-void verifyReturned(const Config &c, const Dev &orig, uint64_t oldId, IOService *cl, Verify &v) {
+void verifyReturned(const Config &c, const Dev &orig, uint64_t oldId, IOService *cl, Verify &v, const Limits &lim) {
 	Dev nd[1] {};
 	uint32_t n = 0;
-	for (uint32_t t = 0; t < kReturnWaitMs && n == 0; t += 250) {
-		IOSleep(250);
+	for (uint32_t t = 0; t < lim.returnMs && n == 0; t += lim.pollMs) {
+		IOSleep(lim.pollMs);
 		n = collect(c, nd, 1, true, orig.id.loc, oldId);
 	}
-	if (n == 0) { v.result = kVerNotReturned; v.why = "did not come back within 8 s"; return; }
+	if (n == 0) { v.result = kVerNotReturned; v.why = "did not come back in time"; return; }
 	IOUSBHostDevice *dev = nd[0].dev;
 	v.regId = nd[0].regId;
 	// 等组合设备驱动设好配置、HID 驱动匹配完，避免和它们抢会话
-	if (dev->waitQuiet(kQuietWaitNs) != kIOReturnSuccess) {
-		v.result = kVerNotReady; v.why = "came back but drivers did not settle within 5 s";
+	if (dev->waitQuiet(lim.quietNs) != kIOReturnSuccess) {
+		v.result = kVerNotReady; v.why = "came back but drivers did not settle in time";
 		dev->release();
 		return;
 	}
 	IOSleep(300);
 	if (!sameIdentity(c, orig, nd[0], v.why)) { v.result = kVerIdentity; dev->release(); return; }
-	if (!openSession(dev, cl, 10, 200)) { v.result = kVerBusy; v.why = "came back but is busy"; dev->release(); return; }
+	if (!openSession(dev, cl, lim.openTries, 200)) { v.result = kVerBusy; v.why = "came back but is busy"; dev->release(); return; }
 	probe(dev, cl, v.q);
 	if (descOk(v.q) && (descVid(v.q) != orig.id.vid || descPid(v.q) != orig.id.pid)) {
 		v.result = kVerIdentity; v.why = "descriptor VID:PID differs";
@@ -412,6 +457,31 @@ void verifyReturned(const Config &c, const Dev &orig, uint64_t oldId, IOService 
 	v.hid = hidDriverAttached(dev);
 	v.dev = dev;
 	v.result = kVerProbed;
+}
+
+// ---- 已知会卡死的型号 / 入睡前重置过的设备（持有 workLock 时使用） ----
+
+bool inList(const Extra *l, uint32_t n, uint16_t vid, uint16_t pid) {
+	for (uint32_t i = 0; i < n && i < kMaxKnown; i++)
+		if (l[i].vid == vid && l[i].pid == pid) return true;
+	return false;
+}
+
+void rememberDefect(const Dev &d) {
+	if (inList(g.known, g.knownCount, d.id.vid, d.id.pid) || g.knownCount >= kMaxKnown) return;
+	g.known[g.knownCount++] = Extra {d.id.vid, d.id.pid};
+}
+
+// 这次唤醒之前的那次入睡里，它是否重置成功（唤醒代号 = 入睡代号 + 1）。查到就取走标记：两轮检查都发现缺陷时，
+// 第二次已隔着唤醒后的重置，不再算到入睡前重置头上，每台设备每次唤醒最多记 1 次
+bool takeSleepMark(const Dev &d, uint32_t gen) {
+	if (g.sleepMarkGen + 1 != gen) return false;
+	for (uint32_t i = 0; i < g.sleepMarkCount && i < kMaxKnown; i++)
+		if (g.sleepMark[i].loc == d.id.loc && g.sleepMark[i].vid == d.id.vid && g.sleepMark[i].pid == d.id.pid) {
+			g.sleepMark[i] = g.sleepMark[--g.sleepMarkCount];
+			return true;
+		}
+	return false;
 }
 
 // ---- 单台设备 ----
@@ -434,8 +504,14 @@ void handle(const Config &c, Dev &d, int reason, uint32_t gen, uint32_t key, IOS
 	probe(d.dev, cl, p);
 	g.checks++;
 	bool defect = isDefect(p), healthy = isHealthy(p);
-	if (defect) g.defects++;
-	else if (!healthy) g.otherFailures++;
+	bool afterReset = defect && isWakeReason(reason) && takeSleepMark(d, gen);
+	if (defect) {
+		g.defects++;
+		rememberDefect(d);
+		if (afterReset) g.defectsAfterReset++;
+	} else if (!healthy) {
+		g.otherFailures++;
+	}
 	bool want = (defect && reason != kTestCheck) || reason == kTestForce;
 	if (healthy && !want) {
 		d.dev->close(cl);
@@ -445,8 +521,9 @@ void handle(const Config &c, Dev &d, int reason, uint32_t gen, uint32_t key, IOS
 		return;
 	}
 	addSum(defect ? "DEFECT" : (healthy ? "ok" : "failed"));
-	logLine("%s %s @%08x: GET_DESCRIPTOR 0x%x len %u, GET_STATUS 0x%x then 0x%x (%u bytes) -> %s", why, label, d.id.loc, p.rd, p.bd,
-	        p.rs1, p.rs, p.bs, defect ? "DEFECT (descriptor ok, status stalled)" : (healthy ? "ok" : "failed, not the known defect - left alone"));
+	logLine("%s %s @%08x: GET_DESCRIPTOR 0x%x len %u, GET_STATUS 0x%x then 0x%x (%u bytes) -> %s%s", why, label, d.id.loc, p.rd, p.bd,
+	        p.rs1, p.rs, p.bs, defect ? "DEFECT (descriptor ok, status stalled)" : (healthy ? "ok" : "failed, not the known defect - left alone"),
+	        afterReset ? " despite pre-sleep reset" : "");
 	if (!want) {
 		d.dev->close(cl);
 		return;
@@ -482,7 +559,7 @@ void handle(const Config &c, Dev &d, int reason, uint32_t gen, uint32_t key, IOS
 			break;
 		}
 		Verify v;
-		verifyReturned(c, d, cur.regId, cl, v);
+		verifyReturned(c, d, cur.regId, cl, v, kWakeLimits);
 		if (v.result == kVerNotReturned) {
 			g.notReturned++;
 			logLine("%s %s: reset %u ok, device %s", why, label, attempt, v.why);
@@ -529,6 +606,9 @@ void handle(const Config &c, Dev &d, int reason, uint32_t gen, uint32_t key, IOS
 
 // ---- 一轮检查 ----
 
+// 扫描用数组放在静态区而不是栈上（约 2 KB）：USB 同步请求本身还要占不少内核栈。只在持有 workLock 时使用
+Dev scanDevs[kMaxDevs];
+
 bool runPass(int reason, uint32_t gen, uint32_t key) {
 	Config c;
 	getConfig(c);
@@ -536,9 +616,8 @@ bool runPass(int reason, uint32_t gen, uint32_t key) {
 	if (!cl) return false;
 	IOLockLock(g.workLock);
 	g.passes++;
-	// 放在静态区而不是栈上（约 2 KB）：USB 同步请求本身还要占不少内核栈。只在持有 workLock 时使用
-	static Dev devs[kMaxDevs];
-	for (auto &d : devs) d = Dev {};
+	Dev *devs = scanDevs;
+	for (auto &d : scanDevs) d = Dev {};
 	uint32_t n = collect(c, devs, kMaxDevs);
 	g.seenCount = n;
 	for (uint32_t i = 0; i < n; i++)
@@ -555,16 +634,154 @@ bool runPass(int reason, uint32_t gen, uint32_t key) {
 	return true;
 }
 
-// ---- 调度 ----
-
-thread_call_param_t wakeParam(uint32_t gen, uint32_t pass, uint32_t tries) {
-	return reinterpret_cast<thread_call_param_t>((static_cast<uintptr_t>(gen) << 8) | ((pass & 0xf) << 4) | (tries & 0xf));
-}
+// ---- 入睡前重置 ----
 
 uint64_t msToAbs(uint32_t ms) {
 	uint64_t abs = 0;
 	clock_interval_to_absolutetime_interval(ms, kMillisecondScale, &abs);
 	return abs;
+}
+
+uint32_t msSince(uint64_t t0) {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	return static_cast<uint32_t>(ns / 1000000ULL);
+}
+
+// 还能动手：真入睡时要求仍在这次入睡流程里（没被唤醒打断、还没放行）；演练时要求系统没有开始入睡
+bool sleepWindowOpen(uint32_t gen, bool dry) {
+	IOSimpleLockLock(g.schedLock);
+	bool open = dry ? !g.sleeping : (g.sleeping && gen == g.wakeGen && g.sleepRef && g.sleepRefGen == gen);
+	IOSimpleLockUnlock(g.schedLock);
+	return open;
+}
+
+void preSleepOne(const Config &c, const Dev &d, uint32_t gen, bool dry, uint64_t t0, IOService *cl) {
+	const char *why = dry ? "test 4 (pre-sleep drill)" : "pre-sleep";
+	char label[64];
+	snprintf(label, sizeof(label), "%04x:%04x %s", d.id.vid, d.id.pid, d.name);
+	const char *skip = nullptr;
+	Probe p;
+	if (d.id.loc == 0) skip = "no locationID";
+	else if (msSince(t0) >= kSleepStartMs) skip = "out of time";
+	else if (!sleepWindowOpen(gen, dry)) skip = "sleep was interrupted";
+	else if (!openSession(d.dev, cl, 2, 100)) skip = "busy";
+	else {
+		probe(d.dev, cl, p);
+		if (!descOk(p)) skip = "descriptor not readable";
+		else if (msSince(t0) >= kSleepStartMs) skip = "out of time";
+		else if (!sleepWindowOpen(gen, dry)) skip = "sleep was interrupted";
+		if (skip) d.dev->close(cl);
+	}
+	if (skip) {
+		g.sleepSkipped++;
+		logLine("%s %s: not reset (%s)", why, label, skip);
+		return;
+	}
+	IOReturn rr = d.dev->reset();   // 要求会话打开期间调用
+	d.dev->close(cl);
+	if (rr != kIOReturnSuccess) {
+		g.sleepErrors++;
+		logLine("%s %s: reset failed 0x%x", why, label, rr);
+		return;
+	}
+	g.sleepResets++;
+	Verify v;
+	verifyReturned(c, d, d.regId, cl, v, kSleepLimits);
+	if (v.result != kVerProbed) {
+		g.sleepErrors++;
+		logLine("%s %s: reset, but %s (%u ms)", why, label, v.why, msSince(t0));
+		return;
+	}
+	bool ok = isHealthy(v.q);
+	uint16_t st = v.q.status;
+	v.dev->close(cl);
+	// 远程唤醒位由系统的驱动设置，这里只是给它一点时间；会话要关着，不挡驱动
+	for (uint32_t i = 0; i < 3 && ok && !(st & kRemoteWakeup) && msSince(t0) + 2000 < kSleepHoldMs && sleepWindowOpen(gen, dry); i++) {
+		IOSleep(200);
+		if (!openSession(v.dev, cl, 1, 0)) break;
+		Probe q;
+		probe(v.dev, cl, q);
+		v.dev->close(cl);
+		ok = isHealthy(q);
+		st = q.status;
+	}
+	v.dev->release();
+	if (ok) {
+		g.sleepReady++;
+		if (!dry && g.sleepMarkCount < kMaxKnown) g.sleepMark[g.sleepMarkCount++] = d.id;
+	} else {
+		g.sleepErrors++;
+	}
+	logLine("%s %s: GET_STATUS 0x%x -> reset -> %s, status 0x%x, remote wakeup %s, HID driver %s (%u ms)", why, label, p.rs,
+	        ok ? "ok" : "NOT ok", st, (st & kRemoteWakeup) ? "on" : "off", v.hid ? "attached" : "not attached yet", msSince(t0));
+}
+
+void preSleepPass(uint32_t gen, uint32_t mode, bool dry) {
+	uint64_t t0 = mach_absolute_time();
+	Config c;
+	getConfig(c);
+	IOService *cl = client();
+	bool locked = false;
+	for (uint32_t t = 0; cl && !(locked = IOLockTryLock(g.workLock)) && t < kSleepLockMs; t += 50) IOSleep(50);
+	if (!locked) {
+		g.sleepSkipped++;
+		logLine("pre-sleep reset skipped: %s", cl ? "a check is still running" : "plugin service not ready");
+		return;
+	}
+	if (!dry) {
+		g.sleepMarkCount = 0;
+		g.sleepMarkGen = gen;
+	}
+	for (auto &d : scanDevs) d = Dev {};
+	uint32_t n = collect(c, scanDevs, kMaxDevs), hit = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		const Dev &d = scanDevs[i];
+		if (mode >= 2 || inList(g.known, g.knownCount, d.id.vid, d.id.pid) || inList(c.sleepDev, c.sleepDevCount, d.id.vid, d.id.pid)) {
+			hit++;
+			preSleepOne(c, d, gen, dry, t0, cl);
+		}
+		d.dev->release();
+	}
+	if (dry && !hit) logLine("test 4 (pre-sleep drill): no matching keyboard among %u", n);
+	if (!dry) g.sleepHoldMs = msSince(t0);
+	IOLockUnlock(g.workLock);
+}
+
+// 放行这次入睡。sleepThread 与 holdThread 都会调用，只有先取到 ref 的那个真正确认，不会重复
+bool releaseSleep(uint32_t gen) {
+	IOSimpleLockLock(g.schedLock);
+	void *ref = g.sleepRefGen == gen ? g.sleepRef : nullptr;
+	if (ref) g.sleepRef = nullptr;
+	IOSimpleLockUnlock(g.schedLock);
+	if (ref) acknowledgeSleepWakeNotification(ref);
+	return ref != nullptr;
+}
+
+void holdThread(thread_call_param_t, thread_call_param_t param) {
+	if (!releaseSleep(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param)))) return;
+	g.sleepTimeouts++;
+	logLine("pre-sleep reset overran %u ms - sleep released", kSleepHoldMs);
+}
+
+void sleepThread(thread_call_param_t, thread_call_param_t param) {
+	uint32_t gen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param));
+	IOSimpleLockLock(g.schedLock);
+	uint32_t mode = g.sleepMode;
+	IOSimpleLockUnlock(g.schedLock);
+	preSleepPass(gen, mode, false);
+	schedulePublish();
+	thread_call_cancel(g.holdCall);
+	releaseSleep(gen);
+	IOSimpleLockLock(g.schedLock);
+	g.sleepBusy = false;
+	IOSimpleLockUnlock(g.schedLock);
+}
+
+// ---- 调度 ----
+
+thread_call_param_t wakeParam(uint32_t gen, uint32_t pass, uint32_t tries) {
+	return reinterpret_cast<thread_call_param_t>((static_cast<uintptr_t>(gen) << 8) | ((pass & 0xf) << 4) | (tries & 0xf));
 }
 
 void wakeThread(thread_call_param_t, thread_call_param_t param) {
@@ -610,7 +827,13 @@ void testThread(thread_call_param_t, thread_call_param_t param) {
 	IOSimpleLockLock(g.schedLock);
 	uint32_t gen = g.wakeGen;
 	uint32_t key = 0x80000000u | (++g.testSeq & 0x7fffffffu);   // 自检的重置预算与唤醒分开
+	uint32_t mode = g.sleepMode;
 	IOSimpleLockUnlock(g.schedLock);
+	if (reason == kTestSleep) {
+		preSleepPass(gen, mode ? mode : 1, true);
+		schedulePublish();
+		return;
+	}
 	if (!runPass(reason, gen, key)) {
 		logLine("%s: plugin service not ready", reasonName(reason));
 		schedulePublish();
@@ -621,10 +844,33 @@ int testHandler SYSCTL_HANDLER_ARGS {
 	int val = 0;
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) return err;
-	if (val < kTestCheck || val > kTestForce) return EINVAL;
+	if (val < kTestCheck || val > kTestSleep) return EINVAL;
 	if (!g.enabled || !g.testCall) return ENXIO;
 	thread_call_enter1(g.testCall, reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(val)));
 	return 0;
+}
+
+int sleepModeHandler SYSCTL_HANDLER_ARGS {
+	int val = static_cast<int>(g.sleepMode);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val < 0 || val > 2) return EINVAL;
+	if (!g.enabled || !g.sleepCall || !g.holdCall) return ENXIO;
+	IOSimpleLockLock(g.schedLock);
+	g.sleepMode = static_cast<uint32_t>(val);
+	IOSimpleLockUnlock(g.schedLock);
+	logLine("pre-sleep reset mode set to %d", val);
+	schedulePublish();
+	return 0;
+}
+
+// boot-arg regkbsleep：只接受 0-2。写错时不猜，保持关闭并在日志里说明
+void applySleepBootArg(int val) {
+	if (val < 0 || val > 2) {
+		logLine("boot-arg regkbsleep=%d is not 0, 1 or 2 - ignored, pre-sleep reset stays off", val);
+		return;
+	}
+	g.sleepMode = static_cast<uint32_t>(val);
 }
 
 void doWake() {
@@ -641,13 +887,36 @@ void doWake() {
 	IOSimpleLockUnlock(g.schedLock);
 }
 
-void doSleep() {
+// 入睡被取消（kIOMessageSystemWillNotSleep）。没进入入睡流程时什么也不做，不影响已安排的唤醒检查
+void doSleepCancelled() {
 	if (!g.enabled) return;
 	IOSimpleLockLock(g.schedLock);
-	g.wakeGen++;
+	if (g.sleeping) {
+		g.sleeping = false;
+		g.wakeGen++;
+	}
+	IOSimpleLockUnlock(g.schedLock);
+}
+
+// 在电源管理工作循环上调用，不能阻塞。返回要内核等待的微秒数，0 = 不等；非 0 时由 sleepThread 或 holdThread 放行 ref
+uint32_t doSleep(void *ref) {
+	if (!g.enabled) return 0;
+	IOSimpleLockLock(g.schedLock);
+	uint32_t gen = ++g.wakeGen;
 	g.sleeping = true;
+	bool hold = ref && g.sleepMode != 0 && g.sleepCall && g.holdCall && !g.sleepBusy;
+	if (hold) {
+		g.sleepBusy = true;
+		g.sleepRef = ref;
+		g.sleepRefGen = gen;
+	}
 	IOSimpleLockUnlock(g.schedLock);
 	thread_call_cancel(g.wakeCall);
+	if (!hold) return 0;
+	auto p = reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(gen));
+	thread_call_enter1_delayed(g.holdCall, p, mach_absolute_time() + msToAbs(kSleepHoldMs));
+	thread_call_enter1(g.sleepCall, p);
+	return kSleepHoldMs * 1000;
 }
 // @replay-end kbd
 
@@ -709,22 +978,28 @@ void fillName(IORegistryEntry *e, char *out, size_t len) {
 	strlcpy(out, e->getName(), len);
 }
 
+// [{idVendor, idProduct}] 列表
+uint32_t readIdList(IOService *svc, const char *key, Extra *out, uint32_t max) {
+	uint32_t n = 0;
+	auto arr = OSDynamicCast(OSArray, svc->getProperty(key));
+	for (unsigned i = 0; arr && i < arr->getCount() && n < max; i++) {
+		auto dict = OSDynamicCast(OSDictionary, arr->getObject(i));
+		if (!dict) continue;
+		auto v = OSDynamicCast(OSNumber, dict->getObject("idVendor"));
+		auto p = OSDynamicCast(OSNumber, dict->getObject("idProduct"));
+		if (!v || !p) continue;
+		out[n].vid = static_cast<uint16_t>(v->unsigned32BitValue());
+		out[n].pid = static_cast<uint16_t>(p->unsigned32BitValue());
+		n++;
+	}
+	return n;
+}
+
 void readRawConfig(IOService *svc, Config &c) {
 	if (auto n = OSDynamicCast(OSNumber, svc->getProperty("KeyboardWakeDelayMs"))) c.wakeDelayMs = n->unsigned32BitValue();
 	if (auto n = OSDynamicCast(OSNumber, svc->getProperty("KeyboardRecheckDelayMs"))) c.recheckDelayMs = n->unsigned32BitValue();
-	c.extraCount = 0;
-	if (auto arr = OSDynamicCast(OSArray, svc->getProperty("KeyboardExtraDevices"))) {
-		for (unsigned i = 0; i < arr->getCount() && c.extraCount < kMaxExtra; i++) {
-			auto dict = OSDynamicCast(OSDictionary, arr->getObject(i));
-			if (!dict) continue;
-			auto v = OSDynamicCast(OSNumber, dict->getObject("idVendor"));
-			auto p = OSDynamicCast(OSNumber, dict->getObject("idProduct"));
-			if (!v || !p) continue;
-			c.extra[c.extraCount].vid = static_cast<uint16_t>(v->unsigned32BitValue());
-			c.extra[c.extraCount].pid = static_cast<uint16_t>(p->unsigned32BitValue());
-			c.extraCount++;
-		}
-	}
+	c.extraCount = readIdList(svc, "KeyboardExtraDevices", c.extra, kMaxExtra);
+	c.sleepDevCount = readIdList(svc, "KeyboardSleepResetDevices", c.sleepDev, kMaxKnown);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -781,6 +1056,23 @@ void publishThread(thread_call_param_t, thread_call_param_t) {
 	setObj(d, "Reset Skipped", NUM(s.skipped));
 	setObj(d, "Stale Checks Skipped", NUM(s.staleSkipped));
 	setObj(d, "Other Failures", NUM(s.otherFailures));
+	setObj(d, "Sleep Reset Mode", NUM(s.sleepMode));
+	setObj(d, "Sleep Resets", NUM(s.sleepResets));
+	setObj(d, "Sleep Resets Ready", NUM(s.sleepReady));
+	setObj(d, "Sleep Reset Skipped", NUM(s.sleepSkipped));
+	setObj(d, "Sleep Reset Errors", NUM(s.sleepErrors));
+	setObj(d, "Sleep Hold ms", NUM(s.sleepHoldMs));
+	setObj(d, "Sleep Hold Timeouts", NUM(s.sleepTimeouts));
+	setObj(d, "Defects After Sleep Reset", NUM(s.defectsAfterReset));
+	if (OSArray *kl = OSArray::withCapacity(kMaxKnown)) {
+		for (uint32_t i = 0; i < s.knownCount && i < kMaxKnown; i++) {
+			char id[12];
+			snprintf(id, sizeof(id), "%04x:%04x", s.known[i].vid, s.known[i].pid);
+			if (OSString *str = OSString::withCString(id)) { kl->setObject(str); str->release(); }
+		}
+		d->setObject("Defective Models", kl);
+		kl->release();
+	}
 	if (OSArray *kl = OSArray::withCapacity(kMaxDevs)) {
 		for (uint32_t i = 0; i < s.seenCount && i < kMaxDevs; i++)
 			if (OSString *str = OSString::withCString(s.seen[i])) { kl->setObject(str); str->release(); }
@@ -812,7 +1104,13 @@ void publishThread(thread_call_param_t, thread_call_param_t) {
 struct sysctl_oid testOid {
 	&sysctl__debug_children, {nullptr}, OID_AUTO, static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED),
 	nullptr, 0, "regression_kb_test", testHandler, "I",
-	"Regression keyboard test: 1 = check all keyboards, 2 = check and fix the stalled-GET_STATUS defect, 3 = force re-enumerate all keyboards", SYSCTL_OID_VERSION, 0
+	"Regression keyboard test: 1 = check all keyboards, 2 = check and fix the stalled-GET_STATUS defect, 3 = force re-enumerate all keyboards, 4 = drill the pre-sleep reset", SYSCTL_OID_VERSION, 0
+};
+
+struct sysctl_oid sleepOid {
+	&sysctl__debug_children, {nullptr}, OID_AUTO, static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED),
+	nullptr, 0, "regression_kb_sleep", sleepModeHandler, "I",
+	"Regression pre-sleep keyboard reset: 0 = off, 1 = keyboards known to freeze, 2 = all keyboards", SYSCTL_OID_VERSION, 0
 };
 
 } // namespace
@@ -830,12 +1128,18 @@ void start() {
 		// 同步 USB 请求与秒级等待：用普通内核优先级，而不是 thread_call 默认的高优先级
 		g.wakeCall = thread_call_allocate_with_priority(wakeThread, nullptr, THREAD_CALL_PRIORITY_KERNEL);
 		g.testCall = thread_call_allocate_with_priority(testThread, nullptr, THREAD_CALL_PRIORITY_KERNEL);
+		g.sleepCall = thread_call_allocate_with_priority(sleepThread, nullptr, THREAD_CALL_PRIORITY_KERNEL);   // 失败只影响入睡前重置
+		g.holdCall = thread_call_allocate(holdThread, nullptr);   // 默认高优先级：兜底放行要准时
+		int mode = 0;
+		if (g.sleepCall && g.holdCall && lilu_get_boot_args("regkbsleep", &mode, sizeof(mode))) applySleepBootArg(mode);
 		if (g.cfgLock && g.workLock && g.schedLock && g.wakeCall && g.testCall && publishCall) {
 			sysctl_register_oid(&testOid);
+			sysctl_register_oid(&sleepOid);
 			g.enabled = true;
 			g.status = "active, waiting for wake notification registration";
 			logLine("keyboard module on (defect: descriptor ok + GET_STATUS stalled 0x%x/0x%x)%s", kStallHost, kStallLegacy,
 			        logLock ? "" : "; log ring unavailable");
+			if (g.sleepMode) logLine("pre-sleep reset mode %u (boot-arg)", g.sleepMode);
 		} else {
 			g.status = "allocation failed - inactive";
 			logLine("keyboard module %s (cfg %d work %d sched %d wake %d test %d publish %d)", g.status, g.cfgLock != nullptr,
@@ -851,7 +1155,9 @@ void start() {
 
 void onWake() { doWake(); }
 
-void onSleep() { doSleep(); }
+uint32_t onSleep(void *ref) { return doSleep(ref); }
+
+void onSleepCancelled() { doSleepCancelled(); }
 
 void setWakeNotifications(bool ok, bool final) {
 	g.wakeNotifications = ok;
