@@ -6,17 +6,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.4] — Unreleased
+## [0.1.4] — 2026-12-23
 
 **macOS 26**
 - Loads on macOS 26 (Darwin 25). AppleIntelCFLGraphicsFramebuffer 24.0.5 of macOS 26.7.5 (25G450), LC_UUID
   `3B89173A-3198-3907-A052-34250A03A923`, is on the whitelist. Compared function by function with 23.0.7: class sizes,
   all structure offsets used and the hot-plug / short-pulse / link-recovery logic are unchanged.
 - Scan lengths are now kept per verified binary (`kVerifiedFbs`). No repair behaviour changed.
-- First run on macOS 26.7.5 (2026-12-23): two real sleeps. Fix B restored the HDMI link once (forced RecoverDPLink, rc 0); the
-  ROG keyboard froze during the second sleep and was recovered 0.6 s after the check. Pre-sleep reset not tried on 26 yet.
+- First runs on macOS 26.7.5 (2026-12-23): three recorded real sleeps. Fix B restored the HDMI link once (forced
+  RecoverDPLink, rc 0) and the post-wake check lit a type C black screen once. The ROG keyboard froze during the second
+  sleep and was recovered 0.6 s after the check. The third sleep (9 h) was the first with the pre-sleep reset: it held
+  sleep for 0.5 s and the keyboard was healthy after the wake. One sleep does not prove that it prevents the freeze.
 
-## [0.1.3] — Unreleased
+## [0.1.3] — 2026-12-21 (released with 0.1.4)
 
 **HPD module**
 - A running post-wake check cycle is cancelled when the system is about to sleep, and checks are scheduled again only
@@ -31,7 +33,7 @@ All notable changes to this project are documented here. The format follows
 **Verification**
 - 17 new offline scenarios (96 in total); the power notification entry point `pmHandler` is now covered as well.
 
-## [0.1.2] — Unreleased
+## [0.1.2] — 2026-12-21 (released with 0.1.4)
 
 **Keyboard module**
 - New, off by default: pre-sleep reset. Keyboards known to freeze (or all keyboards) are re-enumerated and verified just
@@ -107,4 +109,5 @@ findings), plus build and verification improvements.
 - The STALL code inside the kernel is `0xe0005000` (the `0xe000404f` seen in user space is the translated legacy
   code); both are recognised.
 
+[0.1.4]: https://github.com/Radahn93/Regression/releases/tag/v0.1.4
 [0.1.1]: https://github.com/Radahn93/Regression/releases/tag/v0.1.1

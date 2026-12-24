@@ -233,8 +233,10 @@ by the post-wake check about 1.5 s after wake, fix A and fix B each recovered on
 by itself. The ROG keyboard froze during sleep twice; both times it was detected 3 s after wake, re-enumerated and working
 again within 5 s of waking. The pre-sleep reset added in 0.1.2 has not been proven on real hardware yet.
 
-First results with 0.1.4 on macOS 26.7.5: two recorded real sleeps. Fix B restored the HDMI link once; the ROG keyboard
-froze during the second sleep and was recovered 0.6 s after the check.
+First results with 0.1.4 on macOS 26.7.5: three recorded real sleeps. Fix B restored the HDMI link once and the post-wake
+check lit a type C black screen once. The ROG keyboard froze during the second sleep and was recovered 0.6 s after the
+check. The third sleep (9 h) was the first with the pre-sleep reset: it held sleep for 0.5 s and the keyboard was healthy
+after the wake. One sleep does not prove that it prevents the freeze.
 
 ## Limitations
 
